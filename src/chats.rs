@@ -17,7 +17,7 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use crate::{
     Paths, Res,
     accounts::Config,
-    fsutil::{copy_chat_file, copy_tree, par, replace_chat_file, stamp},
+    fsutil::{copy_chat_file, copy_tree, par, replace_chat_file, same_content, stamp},
     transcripts,
 };
 
@@ -84,7 +84,7 @@ pub fn classify(name: &str, is_dir: bool, chat_dirs: bool) -> Kind<'_> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Action {
     Copy { src: PathBuf, dst: PathBuf },
     Mkdir(PathBuf),
@@ -483,6 +483,19 @@ fn plan(members: &[PathBuf], root: &Path, trash: &Path, s: &Snapshot) -> Res<Vec
     Ok(actions)
 }
 
+/// Claude saves some chats again on every launch without changing them.
+fn drop_unchanged(actions: Vec<Action>) -> Res<Vec<Action>> {
+    let kept = Mutex::new(Vec::with_capacity(actions.len()));
+    par(&actions, |action| {
+        let unchanged = matches!(action, Action::Copy { src, dst } if same_content(src, dst));
+        if !unchanged {
+            kept.lock().unwrap().push(action.clone());
+        }
+        Ok(())
+    })?;
+    Ok(kept.into_inner().unwrap())
+}
+
 /// Returns how many actions completed, and the first failure.
 fn apply(actions: &[Action]) -> (usize, Res) {
     let done = AtomicUsize::new(0);
@@ -575,7 +588,7 @@ fn sync_root(
     for id in resolved_ids {
         s.chats.remove(&id);
     }
-    let actions = plan(members, root, trash, &s)?;
+    let actions = drop_unchanged(plan(members, root, trash, &s)?)?;
     if dry {
         let mut lines: Vec<_> = actions.iter().map(|a| a.describe(paths)).collect();
         lines.sort_unstable();
@@ -837,18 +850,16 @@ pub mod tests {
         assert!(body.contains("new"));
         assert!(b.join(format!("local_{other}.json")).exists());
         assert!(!b.join("unrelated.txt").exists());
-        let before = fs::metadata(a.join(format!("local_{CHAT}.json")))
-            .unwrap()
-            .modified()
-            .unwrap();
+        let modified = |dir: &Path| {
+            let file = dir.join(format!("local_{CHAT}.json"));
+            fs::metadata(file).unwrap().modified().unwrap()
+        };
+        assert_eq!(modified(&a), modified(&b));
+
+        let before = modified(&b);
+        chat(&a, CHAT, "new", 0);
         assert!(sync(&paths, &mut config(), false).unwrap());
-        assert_eq!(
-            before,
-            fs::metadata(b.join(format!("local_{CHAT}.json")))
-                .unwrap()
-                .modified()
-                .unwrap()
-        );
+        assert_eq!(modified(&b), before, "an unchanged save isn't copied");
     }
 
     fn chat_on(dir: &Path, id: &str, transcript: Option<&str>, age: u64) {

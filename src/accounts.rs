@@ -179,7 +179,7 @@ fn known_emails(paths: &Paths) -> Res<BTreeMap<String, String>> {
         .collect())
 }
 
-fn short(id: &str) -> &str {
+pub fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
