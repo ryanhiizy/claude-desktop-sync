@@ -114,8 +114,11 @@ fn sync(paths: &Paths, source: Option<&str>, dry: bool) -> Res {
     if cfg.accounts.len() < 2 {
         return Err("add at least two accounts first; see `ccsync list`".into());
     }
-    // A typo should fail before anything is touched.
+    // A typo or an unusable destination should fail before any chat is touched.
     let source = source.map(|q| cfg.resolve(q).cloned()).transpose()?;
+    if let Some(source) = &source {
+        sections::prepare(paths, &cfg, source, dry)?;
+    }
     let chats_ok = chats::sync(paths, &mut cfg, dry)?;
     if let Some(source) = source {
         println!("{}", sections::sync(paths, &cfg, &source, dry)?);

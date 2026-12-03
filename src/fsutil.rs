@@ -47,6 +47,13 @@ pub fn par<T: Sync>(items: &[T], f: impl Fn(&T) -> Res + Sync) -> Res {
     failure.into_inner().unwrap().map_or(Ok(()), Err)
 }
 
+/// False when either file can't be read.
+pub fn same_content(a: &Path, b: &Path) -> bool {
+    let len = |path| fs::metadata(path).map(|m| m.len()).ok();
+    len(a).is_some_and(|size| len(b) == Some(size))
+        && matches!((fs::read(a), fs::read(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Replaces `dst` through a rename so the app never reads half a chat. `dst` takes `src`'s mtime,
 /// which stops a file bouncing between accounts. A write the app made since planning wins.
 pub fn copy_chat_file(src: &Path, dst: &Path) -> Res {

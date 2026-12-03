@@ -26,7 +26,7 @@ quit Claude → ccsync → reopen Claude → switch accounts
 
 ## Chats
 
-Missing and older chats are copied to every org folder of every added account; the newest copy wins. A delete carries over, moving the chat to `~/.ccsync/trash/`. Only `local_<id>.json`, Cowork `local_<id>/` folders and `deleted_<id>` markers are touched.
+Missing and older chats are copied to every org folder of every added account; the newest copy wins. Copies that already match are left alone, so `0 changes` means nothing was out of date. A delete carries over, moving the chat to `~/.ccsync/trash/`. Only `local_<id>.json`, Cowork `local_<id>/` folders and `deleted_<id>` markers are touched.
 
 When copies open different transcripts (`cliSessionId`), sync checks whether Claude records all competing IDs as prior transcripts and whether those copies have older recorded activity. If Claude recorded when it left a prior transcript, activity after that point prevents this check from selecting a continuation. Sync can also use the message history if one transcript contains the last message of every other transcript and all saved chat tips. Sync backs up replaced records before applying the change. When neither check identifies a continuation, choose the transcript you want using the command printed in the conflict report.
 
@@ -41,7 +41,7 @@ An account's first sync backs up both chat folders to `~/.ccsync/backups/`. If a
 
 ## Sections
 
-`ccsync <account>` copies that account's sections to whichever account Claude is signed in to. You only name the source. Same-named sections keep the signed-in account's section ID, missing ones are created, and extra ones are replaced. Chats the account doesn't have are left out.
+`ccsync <account>` copies that account's sections to whichever account Claude is signed in to. You only name the source. Same-named sections keep the signed-in account's section ID, missing ones are created, and extra ones are replaced. Chats the account doesn't have are left out. Sections you ordered by hand keep their order. The signed-in account must be added first.
 
 Reopen Claude after running it, and the signed-in account uploads the result. The storage it changes is backed up first.
 

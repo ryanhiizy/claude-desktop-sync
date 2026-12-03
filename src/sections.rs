@@ -12,12 +12,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use rusty_leveldb::{DB, Options, WriteBatch};
+use rusty_leveldb::{DB, LdbIterator, Options, WriteBatch};
 use serde_json::{Map, Value, json};
 
 use crate::{
     Paths, Res,
-    accounts::{Account, Config},
+    accounts::{Account, Config, short},
     fsutil::{copy_tree, prepare_atomic, stamp, temp_sibling},
 };
 
@@ -26,6 +26,9 @@ const PENDING: &str = "ccd-sync-pending:ccd/dframe-store";
 const STORE: &str = "dframe-store";
 const MIRRORS: [&str; 2] = ["dframe-group-scopes", "dframe-code-sections"];
 const LOCAL_CHAT: &str = "code:local_";
+/// Per-account preference naming the sections this Mac shows in manual order. Claude re-sorts the
+/// local chats of any section missing from it.
+const ORDERED_HERE: &str = "code-sections-ordered-here";
 
 fn decode(raw: &[u8]) -> Res<String> {
     match raw.split_first() {
@@ -53,10 +56,20 @@ fn storage_key(key: &str) -> Vec<u8> {
     [KEY_PREFIX, key.as_bytes()].concat()
 }
 
+/// Looks a key up by seeking. `DB::get` in rusty-leveldb 4.0.2 reports a key as missing when the
+/// key after it was deleted, which is how Claude leaves `ccd-sync-owner` after each upload.
+fn get(db: &mut DB, key: &str) -> Res<Option<Vec<u8>>> {
+    let key = storage_key(key);
+    let mut entries = db.new_iter()?;
+    entries.seek(&key);
+    Ok(entries
+        .current()
+        .filter(|(found, _)| found[..] == key[..])
+        .map(|(_, value)| value.to_vec()))
+}
+
 fn read(db: &mut DB, key: &str) -> Res<Option<String>> {
-    db.get(&storage_key(key))
-        .map(|raw| decode(&raw))
-        .transpose()
+    get(db, key)?.map(|raw| decode(&raw)).transpose()
 }
 
 fn read_json(db: &mut DB, key: &str) -> Res<Value> {
@@ -187,6 +200,22 @@ fn remap(
     })
 }
 
+/// The source's manually ordered sections. Claude keeps `orderedGroups` only for the signed-in
+/// account, so for any other the preference is the one record left on this Mac.
+fn ordered_sections(source: &Value, ordered_here: &Value) -> Vec<Value> {
+    let ordered = |id: &Value| match source["orderedGroups"].as_array() {
+        Some(ids) => ids.contains(id),
+        None => id.as_str().is_some_and(|id| ordered_here[id] == true),
+    };
+    source["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|group| group["id"].clone())
+        .filter(ordered)
+        .collect()
+}
+
 fn leveldb_dir(paths: &Paths) -> PathBuf {
     paths.app().join("Local Storage/leveldb")
 }
@@ -240,23 +269,51 @@ fn source_scope(groups: &Map<String, Value>, source: &str) -> Option<String> {
         .map(|(scope, _)| (*scope).clone())
 }
 
-pub fn sync(paths: &Paths, cfg: &Config, source: &Account, dry: bool) -> Res<String> {
-    let mut storage = Storage::open(paths, dry)?;
-    let db = &mut storage.db;
+/// The signed-in account and org.
+fn signed_in(db: &mut DB) -> Res<(String, String)> {
     let owner = read(db, "ccd-sync-owner")?
         .filter(|o| !o.is_empty())
         .ok_or("no signed-in account found")?;
+    let org = read(db, "ccd-sync-org")?
+        .filter(|o| !o.is_empty() && o != "mixed")
+        .ok_or("signed-in org isn't settled")?;
+    Ok((owner, org))
+}
+
+/// Makes sure the chat sync reaches the signed-in account, since sections only keep chats it has.
+/// Claude creates an org's chat folder some time after the first sign-in.
+pub fn prepare(paths: &Paths, cfg: &Config, source: &Account, dry: bool) -> Res {
+    let (owner, org) = signed_in(&mut Storage::open(paths, true)?.db)?;
+    if owner == source.id {
+        return Ok(());
+    }
+    let dir = paths.code_root().join(&owner);
+    // Before the check below, because `ccsync add` only accepts accounts with a folder.
+    if !dry {
+        fs::create_dir_all(dir.join(&org))?;
+    }
+    if cfg.accounts.iter().all(|a| a.id != owner) {
+        return Err(format!(
+            "the signed-in account isn't added; run `ccsync add <its email> {}` first",
+            short(&owner)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub fn sync(paths: &Paths, cfg: &Config, source: &Account, dry: bool) -> Res<String> {
+    let mut storage = Storage::open(paths, dry)?;
+    let db = &mut storage.db;
+    let (owner, org) = signed_in(db)?;
     if owner == source.id {
         return Ok(format!(
             "{} is signed in, so there's nothing to copy; switch to the account to update",
             source.email
         ));
     }
-    let org = read(db, "ccd-sync-org")?
-        .filter(|o| !o.is_empty() && o != "mixed")
-        .ok_or("signed-in org isn't settled")?;
     let dest = format!("{owner}/{org}");
-    if db.get(&storage_key(PENDING)).is_some() {
+    if get(db, PENDING)?.is_some() {
         return Err(
             "Claude has sidebar edits waiting to upload; open it once to let them finish".into(),
         );
@@ -269,7 +326,7 @@ pub fn sync(paths: &Paths, cfg: &Config, source: &Account, dry: bool) -> Res<Str
     let groups = object_mut(&mut store["state"]["customGroupsByScope"], "sidebar store")?;
     let src = source_scope(groups, &source.id)
         .ok_or_else(|| format!("no saved sections for {}; sign in to it once", source.email))?;
-    let source_groups = groups[&src].clone();
+    let mut source_groups = groups[&src].clone();
     if source_groups["groups"].as_array().is_none_or(Vec::is_empty) {
         return Err(format!("{} has no sections to copy", source.email).into());
     }
@@ -278,6 +335,18 @@ pub fn sync(paths: &Paths, cfg: &Config, source: &Account, dry: bool) -> Res<Str
     let source_layout = layouts
         .get(&src)
         .ok_or_else(|| format!("no section layout for {}", source.email))?;
+
+    let config_path = paths.app().join("claude_desktop_config.json");
+    let raw_config = fs::read(&config_path)?;
+    let mut config: Value = serde_json::from_slice(&raw_config)?;
+    let prefs = &mut config["preferences"]["epitaxyPrefs"];
+    let ordered_key = |account: &str| format!("{ORDERED_HERE}.{account}");
+    let ordered = ordered_sections(&source_groups, &prefs[ordered_key(&source.id)]);
+    if ordered.is_empty() && target_groups.get("orderedGroups").is_none() {
+        object_mut(&mut source_groups, "section list")?.remove("orderedGroups");
+    } else {
+        source_groups["orderedGroups"] = ordered.into();
+    }
 
     let dir = paths.code_root().join(&owner).join(&org);
     let keep = |member: &str| {
@@ -288,7 +357,18 @@ pub fn sync(paths: &Paths, cfg: &Config, source: &Account, dry: bool) -> Res<Str
     };
     let new = remap(&source_groups, &target_groups, source_layout, &keep)?;
     let target = cfg.email_of(&owner);
-    if target_groups == new.groups && layouts.get(&dest) == Some(&new.layout) {
+    let ordered_here: Map<String, Value> = new.groups["orderedGroups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| Some((id.as_str()?.to_owned(), true.into())))
+        .collect();
+    let ordered_key = ordered_key(&owner);
+    let order_matches = match prefs[&ordered_key].as_object() {
+        Some(current) => *current == ordered_here,
+        None => ordered_here.is_empty(),
+    };
+    if target_groups == new.groups && layouts.get(&dest) == Some(&new.layout) && order_matches {
         return Ok(format!("{target} already has {}'s sections", source.email));
     }
     let chats = new.groups["assignments"].as_object().map_or(0, Map::len);
@@ -308,10 +388,6 @@ pub fn sync(paths: &Paths, cfg: &Config, source: &Account, dry: bool) -> Res<Str
     object_mut(&mut store["state"]["customGroupsByScope"], "sidebar store")?
         .insert(dest.clone(), new.groups.clone());
 
-    let config_path = paths.app().join("claude_desktop_config.json");
-    let raw_config = fs::read(&config_path)?;
-    let mut config: Value = serde_json::from_slice(&raw_config)?;
-    let prefs = &mut config["preferences"]["epitaxyPrefs"];
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
     let mut updates: Vec<(String, Vec<u8>)> = Vec::new();
     for (name, value) in MIRRORS.iter().zip([&new.groups, &new.layout]) {
@@ -323,6 +399,12 @@ pub fn sync(paths: &Paths, cfg: &Config, source: &Account, dry: bool) -> Res<Str
         envelope["timestamp"] = now.into();
         updates.push((wire, encode(&envelope.to_string())));
     }
+    let envelope = json!({"value": ordered_here, "tabId": "", "timestamp": now});
+    updates.push((
+        format!("LSS-persisted.{ordered_key}"),
+        encode(&envelope.to_string()),
+    ));
+    prefs[&ordered_key] = ordered_here.into();
     updates.push((STORE.to_owned(), encode(&store.to_string())));
     updates.push((PENDING.to_owned(), encode(&dest)));
 
@@ -332,8 +414,8 @@ pub fn sync(paths: &Paths, cfg: &Config, source: &Account, dry: bool) -> Res<Str
 
     let originals: Vec<_> = updates
         .iter()
-        .map(|(key, _)| (key.clone(), db.get(&storage_key(key))))
-        .collect();
+        .map(|(key, _)| Ok((key.clone(), get(db, key)?)))
+        .collect::<Res<_>>()?;
     let new_config = prepare_atomic(
         &config_path,
         serde_json::to_string_pretty(&config)?.as_bytes(),
@@ -368,6 +450,10 @@ pub fn sync(paths: &Paths, cfg: &Config, source: &Account, dry: bool) -> Res<Str
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
+    use rusty_leveldb::FilterPolicy;
+
     use super::*;
     use crate::chats::tests::{A, B, ORG, config, sandbox};
 
@@ -536,7 +622,7 @@ mod tests {
             fs::read(paths.app().join("claude_desktop_config.json")).unwrap(),
             before
         );
-        assert!(reopen(&paths).get(&storage_key(PENDING)).is_none());
+        assert!(get(&mut reopen(&paths), PENDING).unwrap().is_none());
     }
 
     #[test]
@@ -567,7 +653,91 @@ mod tests {
             fs::read(paths.app().join("claude_desktop_config.json")).unwrap(),
             before
         );
-        assert!(reopen(&paths).get(&storage_key(PENDING)).is_none());
+        assert!(get(&mut reopen(&paths), PENDING).unwrap().is_none());
+    }
+
+    /// The library's default filter hides the bug in tables it writes itself.
+    struct NoFilter;
+
+    impl FilterPolicy for NoFilter {
+        fn name(&self) -> &'static str {
+            "none"
+        }
+        fn create_filter(&self, _: &[u8], _: &[usize]) -> Vec<u8> {
+            Vec::new()
+        }
+        fn key_may_match(&self, _: &[u8], _: &[u8]) -> bool {
+            true
+        }
+    }
+
+    /// Claude deletes the pending marker, the key after `ccd-sync-owner`, once it has uploaded.
+    #[test]
+    fn finds_the_signed_in_account_after_an_upload() {
+        let paths = fixture("uploaded", B);
+        let cfg = config();
+        sync(&paths, &cfg, &account(&cfg, A), false).unwrap();
+        let mut db = reopen(&paths);
+        db.compact_range(b"_", b"`").unwrap();
+        db.put(&storage_key("ccd-session-store"), &encode("{}"))
+            .unwrap();
+        db.delete(&storage_key(PENDING)).unwrap();
+        db.close().unwrap();
+        drop(db);
+        // Moves the delete out of the log into its own table, where the lookup goes wrong.
+        let opts = Options {
+            reuse_logs: false,
+            filter_policy: Rc::new(Box::new(NoFilter)),
+            ..Options::default()
+        };
+        DB::open(leveldb_dir(&paths), opts)
+            .unwrap()
+            .close()
+            .unwrap();
+
+        let out = sync(&paths, &cfg, &account(&cfg, A), false).unwrap();
+
+        assert!(out.contains("already has"), "{out}");
+    }
+
+    #[test]
+    fn manual_order_survives_the_source_signing_out() {
+        let paths = fixture("ordered", B);
+        let file = paths.app().join("claude_desktop_config.json");
+        let load = || -> Value { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
+        let mut before = load();
+        before["preferences"]["epitaxyPrefs"][format!("{ORDERED_HERE}.{A}")] =
+            json!({"s-bang": true, "s-me": "elsewhere", "s-deleted": true});
+        fs::write(&file, before.to_string()).unwrap();
+        let cfg = config();
+
+        sync(&paths, &cfg, &account(&cfg, A), false).unwrap();
+
+        let mut db = reopen(&paths);
+        let key = format!("{ORDERED_HERE}.{B}");
+        let here = json!({"t-bang": true});
+        assert_eq!(load()["preferences"]["epitaxyPrefs"][&key], here);
+        let stored = read_json(&mut db, &format!("LSS-persisted.{key}")).unwrap();
+        assert_eq!(stored["value"], here);
+        let store = read_json(&mut db, STORE).unwrap();
+        let groups = &store["state"]["customGroupsByScope"][format!("{B}/{ORG}")];
+        assert_eq!(groups["orderedGroups"], json!(["t-bang"]));
+    }
+
+    #[test]
+    fn the_signed_in_account_must_be_added_first() {
+        let paths = fixture("not-added", B);
+        let mut cfg = config();
+        let source = account(&cfg, A);
+        let dir = paths.code_root().join(B);
+        fs::remove_dir_all(&dir).unwrap();
+
+        prepare(&paths, &cfg, &source, false).unwrap();
+        assert!(dir.join(ORG).is_dir());
+
+        cfg.accounts.retain(|a| a.id != B);
+        let refused = prepare(&paths, &cfg, &source, false).unwrap_err();
+        assert!(refused.to_string().contains("ccsync add"), "{refused}");
     }
 
     #[test]
